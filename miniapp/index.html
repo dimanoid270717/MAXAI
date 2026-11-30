@@ -15,21 +15,220 @@
 <section class="section"><div class="section-head"><h2>Мои генерации</h2><button class="muted" id="refresh" style="background:none;border:0;color:#bba4ff">Обновить</button></div><div class="history" id="history"><div class="notice">История появится после входа.</div></div></section>
 <div class="footer">NEUROPIX AI · Создавай больше, чем представляешь</div></main>
 <script>
-(function(){
-const $=function(s){return document.querySelector(s)}, $=function(s){return Array.from(document.querySelectorAll(s))};\nfunction diagnostic(message){const el=$("#np-diagnostic");if(el){el.textContent="Диагностика Mini App: "+message;el.classList.add("show")}}\nwindow.addEventListener("error",function(e){diagnostic("Ошибка JavaScript: "+(e.message||"неизвестная ошибка")+" ("+(e.filename||"скрипт")+(e.lineno?":"+e.lineno:"")+")")});\nwindow.addEventListener("unhandledrejection",function(e){const r=e.reason;diagnostic("Ошибка выполнения: "+(r&&r.message?r.message:String(r))) });\nconst bridgeScript=document.querySelector('script[src*="max-web-app.js"]');\nif(bridgeScript){bridgeScript.addEventListener("error",function(){diagnostic("Не удалось загрузить библиотеку MAX Bridge (max-web-app.js)")});bridgeScript.addEventListener("load",function(){if(!window.WebApp)diagnostic("Библиотека MAX загружена, но window.WebApp отсутствует")})}
-let token="",kind="image",pendingTransferOrder="",settings={generation_enabled:false};
+(function () {
+  "use strict";
+  const $ = (selector) => document.querySelector(selector);
+  const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+  let token = "";
+  let kind = "image";
+  let pendingTransferOrder = "";
+  let settings = { generation_enabled: false, payments_enabled: false };
 
-function note(message,error){$("#generation-note").textContent=message;$("#generation-note").classList.toggle("error",!!error)}
-async function api(path,options){options=options||{};const response=await fetch(path,Object.assign({},options,{headers:Object.assign({"Content-Type":"application/json","Authorization":"Bearer "+token},options.headers||{})}));const data=await response.json().catch(()=>({detail:"Ошибка сервера"}));if(!response.ok)throw new Error(data.detail||"Ошибка запроса");return data}
-function quality(){const q=$("#quality");q.innerHTML=kind==="image"?"<option value='1K'>Фото 1K — 15 кредитов</option><option value='2K'>Фото 2K — 20 кредитов</option><option value='4K'>Фото 4K — 35 кредитов</option>":"<option value='480p'>Видео 480p — 149 кредитов</option><option value='720p'>Видео 720p — 299 кредитов</option>"}
-function esc(value){return String(value==null?"":value).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
-function safeResultUrl(value){try{const u=new URL(value);return (u.protocol==="https:"||u.protocol==="http:")?u.href:""}catch(_){return ""}}
-function history(items){const el=$("#history");if(!items.length){el.innerHTML="<div class='notice'>Пока нет генераций. Создай первую!</div>";return}el.innerHTML=items.map(function(x){const p=esc((x.prompt||"").slice(0,240));const link=safeResultUrl(x.result_url);return "<article class='item'><div class='item-top'><b>"+(x.kind==="image"?"Фото":"Видео")+" #"+esc(x.id)+"</b><span class='status'>"+esc(x.status)+"</span></div><p>"+p+"</p>"+(link?"<a href='"+esc(link)+"' target='_blank' rel='noopener noreferrer'>Открыть результат</a>":"")+"</article>"}).join("")}
-async function refresh(){const pair=await Promise.all([api("/miniapp/api/me"),api("/miniapp/api/history")]);const me=pair[0];$("#balance").textContent=me.balance+" кр." ;$("#welcome").textContent=(me.user&&me.user.first_name)||"Пользователь";settings=me;$("#generate").disabled=!settings.generation_enabled;$(".buy").forEach(function(b){b.disabled=!settings.payments_enabled;b.textContent=settings.payments_enabled?"Перевод":"Скоро"});note(settings.generation_enabled?"Готово к созданию. Стоимость спишется после запуска.":"Генерация временно выключена на этапе проверки ИИ-провайдера.");history(pair[1].items)}
-async function start(){diagnostic("Страница загружена. Проверяю подключение MAX Bridge…");if(!window.WebApp){await Promise.race([new Promise(function(resolve){window.addEventListener("max-bridge-ready",resolve,{once:true});window.addEventListener("max-bridge-failed",resolve,{once:true})}),new Promise(function(resolve){setTimeout(resolve,4000)})])}const bridge=window.WebApp;diagnostic("Страница загружена. MAX Bridge: "+(bridge?"обнаружен":"не загрузился")+". initData: "+(bridge&&bridge.initData?"получен":"не получен")+".");if(!bridge||!bridge.initData){note("Интерфейс загружен, но MAX не передал авторизацию. Bridge: "+(bridge?"есть":"нет")+".",true);return}try{const response=await fetch("/miniapp/api/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({init_data:bridge.initData})});const data=await response.json();if(!response.ok)throw new Error(data.detail||"Авторизация не прошла");token=data.token;await refresh()}catch(e){note(e.message,true)}}
-$$(".tab").forEach(function(btn){btn.addEventListener("click",function(){$$(".tab").forEach(function(x){x.classList.toggle("active",x===btn)});kind=btn.dataset.kind;quality()})});
-$("#generate").addEventListener("click",async function(){const prompt=$("#prompt").value.trim();if(prompt.length<5){note("Добавь подробностей в описание.",true);return}$("#generate").disabled=true;note("Отправляем задачу…");try{const r=await api("/miniapp/api/generate",{method:"POST",body:JSON.stringify({kind:kind,prompt:prompt,resolution:$("#quality").value})});note("Задача №"+r.generation_id+" отправлена. Результат появится в истории.");await refresh()}catch(e){note(e.message,true)}finally{$("#generate").disabled=!settings.generation_enabled}});
-$(".buy").forEach(function(btn){btn.addEventListener("click",async function(){if(!token){note("Сначала открой приложение из MAX.",true);return}try{const r=await api("/miniapp/api/payment",{method:"POST",body:JSON.stringify({credits:Number(btn.dataset.buy)})});pendingTransferOrder=r.order_code;$("#payment-instructions").hidden=false;$("#payment-instructions").textContent="Заказ №"+r.order_code+" · "+r.credits+" кредитов · "+r.amount_rub+" ₽. Получатель: "+r.recipient_name+". Реквизиты: "+r.transfer_details+". В назначении перевода укажи код заказа. После фактического перевода нажми кнопку ниже.";$("#confirm-transfer").hidden=false;note("Заказ создан. Переведи точную сумму по указанным реквизитам.")}catch(e){note(e.message,true)}})});$("#confirm-transfer").addEventListener("click",async function(){if(!pendingTransferOrder)return;try{await api("/miniapp/api/payment/"+encodeURIComponent(pendingTransferOrder)+"/submitted",{method:"POST"});$("#confirm-transfer").hidden=true;$("#payment-instructions").hidden=true;note("Перевод отмечен. Проверим поступление и начислим кредиты после подтверждения.");pendingTransferOrder=""}catch(e){note(e.message,true)}});
-$("#refresh").addEventListener("click",function(){refresh().catch(function(e){note(e.message,true)})});start();window.setInterval(function(){if(token&&document.visibilityState==="visible"){refresh().catch(function(){})}},12000);
+  function diagnostic(message) {
+    const el = $("#np-diagnostic");
+    if (el) {
+      el.textContent = "Диагностика Mini App: " + message;
+      el.classList.add("show");
+    }
+  }
+
+  function note(message, isError) {
+    $("#generation-note").textContent = message;
+    $("#generation-note").classList.toggle("error", Boolean(isError));
+  }
+
+  window.addEventListener("error", (event) => {
+    diagnostic("Ошибка JavaScript: " + (event.message || "неизвестная ошибка"));
+  });
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason;
+    diagnostic("Ошибка выполнения: " + (reason && reason.message ? reason.message : String(reason)));
+  });
+
+  async function api(path, options) {
+    const opts = options || {};
+    const headers = Object.assign(
+      { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+      opts.headers || {}
+    );
+    const response = await fetch(path, Object.assign({}, opts, { headers }));
+    const data = await response.json().catch(() => ({ detail: "Сервер вернул некорректный ответ" }));
+    if (!response.ok) {
+      const detail = typeof data.detail === "string" ? data.detail : "Ошибка запроса (" + response.status + ")";
+      throw new Error(detail);
+    }
+    return data;
+  }
+
+  function updateQualityOptions() {
+    const select = $("#quality");
+    select.innerHTML = kind === "image"
+      ? "<option value='1K'>Фото 1K — 15 кредитов</option><option value='2K'>Фото 2K — 20 кредитов</option><option value='4K'>Фото 4K — 35 кредитов</option>"
+      : "<option value='480p'>Видео 480p — 149 кредитов</option><option value='720p'>Видео 720p — 299 кредитов</option>";
+  }
+
+  function escapeHtml(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[char]);
+  }
+
+  function safeResultUrl(value) {
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function renderHistory(items) {
+    const el = $("#history");
+    if (!items.length) {
+      el.innerHTML = "<div class='notice'>Пока нет генераций. Создай первую!</div>";
+      return;
+    }
+    el.innerHTML = items.map((item) => {
+      const prompt = escapeHtml((item.prompt || "").slice(0, 240));
+      const link = safeResultUrl(item.result_url);
+      return "<article class='item'><div class='item-top'><b>" +
+        (item.kind === "image" ? "Фото" : "Видео") + " #" + escapeHtml(item.id) +
+        "</b><span class='status'>" + escapeHtml(item.status) +
+        "</span></div><p>" + prompt + "</p>" +
+        (link ? "<a href='" + escapeHtml(link) + "' target='_blank' rel='noopener noreferrer'>Открыть результат</a>" : "") +
+        "</article>";
+    }).join("");
+  }
+
+  async function refreshData() {
+    const [me, history] = await Promise.all([
+      api("/miniapp/api/me"),
+      api("/miniapp/api/history")
+    ]);
+    $("#balance").textContent = me.balance + " кр.";
+    $("#welcome").textContent = (me.user && me.user.first_name) || "Пользователь";
+    settings = me;
+    $("#generate").disabled = !settings.generation_enabled;
+    $$(".buy").forEach((button) => {
+      button.disabled = !settings.payments_enabled;
+      button.textContent = settings.payments_enabled ? "Купить" : "Скоро";
+    });
+    note(settings.generation_enabled
+      ? "Готово к созданию. Стоимость спишется после запуска."
+      : "Генерация временно выключена на этапе проверки ИИ-провайдера.");
+    renderHistory(history.items || []);
+  }
+
+  async function start() {
+    diagnostic("Страница загружена. Проверяю подключение MAX Bridge…");
+    const bridgeScript = document.querySelector('script[src*="max-web-app.js"]');
+    if (!window.WebApp && bridgeScript) {
+      await Promise.race([
+        new Promise((resolve) => {
+          bridgeScript.addEventListener("load", resolve, { once: true });
+          bridgeScript.addEventListener("error", resolve, { once: true });
+        }),
+        new Promise((resolve) => window.setTimeout(resolve, 4000))
+      ]);
+    }
+    const bridge = window.WebApp;
+    const initData = bridge && typeof bridge.initData === "string" ? bridge.initData : "";
+    diagnostic("MAX Bridge: " + (bridge ? "обнаружен" : "не загружен") +
+      "; initData: " + (initData ? "получен" : "не получен") + ".");
+    if (!bridge || !initData) {
+      note("Страница открылась, но MAX не передал данные авторизации. Закрой приложение и открой его из чата с ботом.", true);
+      return;
+    }
+    try {
+      const response = await fetch("/miniapp/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ init_data: initData })
+      });
+      const data = await response.json().catch(() => ({ detail: "Сервер вернул некорректный ответ" }));
+      if (!response.ok) throw new Error(data.detail || "Авторизация не прошла");
+      token = data.token;
+      await refreshData();
+    } catch (error) {
+      note(error.message || "Не удалось войти в приложение.", true);
+      diagnostic("Ошибка авторизации: " + (error.message || String(error)));
+    }
+  }
+
+  $$(".tab").forEach((button) => {
+    button.addEventListener("click", () => {
+      $$(".tab").forEach((tab) => tab.classList.toggle("active", tab === button));
+      kind = button.dataset.kind;
+      updateQualityOptions();
+    });
+  });
+
+  $("#generate").addEventListener("click", async () => {
+    const prompt = $("#prompt").value.trim();
+    if (prompt.length < 5) {
+      note("Добавь подробностей в описание.", true);
+      return;
+    }
+    $("#generate").disabled = true;
+    note("Отправляем задачу…");
+    try {
+      const result = await api("/miniapp/api/generate", {
+        method: "POST",
+        body: JSON.stringify({ kind, prompt, resolution: $("#quality").value })
+      });
+      note("Задача №" + result.generation_id + " отправлена. Результат появится в истории.");
+      await refreshData();
+    } catch (error) {
+      note(error.message, true);
+    } finally {
+      $("#generate").disabled = !settings.generation_enabled;
+    }
+  });
+
+  $$(".buy").forEach((button) => {
+    button.addEventListener("click", async () => {
+      try {
+        const result = await api("/miniapp/api/payment", {
+          method: "POST",
+          body: JSON.stringify({ credits: Number(button.dataset.buy) })
+        });
+        pendingTransferOrder = result.order_code;
+        $("#payment-instructions").hidden = false;
+        $("#payment-instructions").textContent =
+          "Заказ №" + result.order_code + " · " + result.credits + " кредитов · " +
+          result.amount_rub + " ₽. Получатель: " + result.recipient_name +
+          ". Реквизиты: " + result.transfer_details +
+          ". После фактического перевода нажми кнопку ниже.";
+        $("#confirm-transfer").hidden = false;
+        note("Заказ создан. Переведи точную сумму по указанным реквизитам.");
+      } catch (error) {
+        note(error.message, true);
+      }
+    });
+  });
+
+  $("#confirm-transfer").addEventListener("click", async () => {
+    if (!pendingTransferOrder) return;
+    try {
+      await api("/miniapp/api/payment/" + encodeURIComponent(pendingTransferOrder) + "/submitted", { method: "POST" });
+      $("#confirm-transfer").hidden = true;
+      $("#payment-instructions").hidden = true;
+      pendingTransferOrder = "";
+      note("Перевод отмечен. Проверим поступление и начислим кредиты после подтверждения.");
+    } catch (error) {
+      note(error.message, true);
+    }
+  });
+
+  $("#refresh").addEventListener("click", () => {
+    refreshData().catch((error) => note(error.message, true));
+  });
+
+  start();
+  window.setInterval(() => {
+    if (token && document.visibilityState === "visible") {
+      refreshData().catch(() => {});
+    }
+  }, 12000);
 })();
 </script></body></html>
