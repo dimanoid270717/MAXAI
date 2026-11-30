@@ -9,6 +9,7 @@ import psycopg
 from psycopg.rows import dict_row
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from gen202 import Gen202Client, Gen202Error
@@ -1271,3 +1272,15 @@ async def register_webhook(x_admin_secret: str | None = Header(default=None)):
     if response.is_error or (isinstance(data, dict) and data.get("success") is False):
         raise HTTPException(status_code=502, detail={"status": response.status_code, "response": data})
     return {"ok": True, "response": data}
+
+
+# Serve the Mini App from the same production service as the MAX bot.
+from miniapp import INDEX as MINIAPP_INDEX, router as miniapp_router
+app.include_router(miniapp_router)
+
+
+@app.get("/", include_in_schema=False)
+async def root_miniapp():
+    if not MINIAPP_INDEX.is_file():
+        raise HTTPException(status_code=503, detail="Интерфейс Mini App ещё не установлен")
+    return FileResponse(MINIAPP_INDEX)
