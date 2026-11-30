@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import secrets
@@ -9,6 +10,7 @@ import psycopg
 from psycopg.rows import dict_row
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from gen202 import Gen202Client, Gen202Error
@@ -79,6 +81,26 @@ def initialize_database():
     if _db_initialized:
         return
     with db_connect() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS processed_max_events (
+                event_key TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'processing',
+                claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                processed_at TIMESTAMPTZ
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS processed_max_events_processed_at_idx
+            ON processed_max_events(processed_at)
+        """)
+        conn.execute("""
+            ALTER TABLE processed_max_events
+            ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'processed'
+        """)
+        conn.execute("""
+            ALTER TABLE processed_max_events
+            ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 max_user_id BIGINT PRIMARY KEY,
@@ -197,7 +219,54 @@ def initialize_database():
         conn.execute("""
             ALTER TABLE generation_history ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ
         """)
+        conn.execute("""
+            ALTER TABLE generation_history ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ
+        """)
+        conn.execute("""
+            ALTER TABLE generation_history ADD COLUMN IF NOT EXISTS notification_sent_at TIMESTAMPTZ
+        """)
+        conn.execute("""
+            ALTER TABLE generation_history ADD COLUMN IF NOT EXISTS submission_started_at TIMESTAMPTZ
+        """)
     _db_initialized = True
+
+
+def max_event_key(update: dict) -> str | None:
+    """Stable key for MAX message_created webhook retries."""
+    if update.get("update_type") != "message_created":
+        return None
+    message = update.get("message") or {}
+    body = message.get("body") or {}
+    mid = body.get("mid") or message.get("mid")
+    if not mid:
+        return None
+    return f"max:message_created:{str(mid)}"
+
+
+def claim_max_event(event_key: str) -> bool:
+    """Atomically claim a webhook event; False means it was already processed."""
+    initialize_database()
+    with db_connect() as conn:
+        row = conn.execute("""
+            INSERT INTO processed_max_events(event_key, status, claimed_at)
+            VALUES (%s, 'processing', NOW())
+            ON CONFLICT(event_key) DO UPDATE
+            SET status='processing', claimed_at=NOW()
+            WHERE processed_max_events.status <> 'processed'
+              AND processed_max_events.claimed_at < NOW() - INTERVAL '5 minutes'
+            RETURNING event_key
+        """, (event_key,)).fetchone()
+    return bool(row)
+
+
+def mark_max_event_processed(event_key: str) -> None:
+    initialize_database()
+    with db_connect() as conn:
+        conn.execute("""
+            UPDATE processed_max_events
+            SET status='processed', processed_at=NOW()
+            WHERE event_key=%s AND status='processing'
+        """, (event_key,))
 
 
 def save_user(user_id: int, username=None, first_name=None):
@@ -247,6 +316,106 @@ def create_pending_purchase_order(user_id: int, credits: int, amount_rub: int) -
             VALUES (%s, %s, %s, %s, 'awaiting_payment')
         """, (code, user_id, credits, amount_rub))
     return code
+
+
+def create_manual_transfer_order(user_id: int, credits: int, amount_rub: int) -> str:
+    order_code = create_pending_purchase_order(user_id, credits, amount_rub)
+    initialize_database()
+    with db_connect() as conn:
+        conn.execute("""
+            UPDATE purchase_orders
+            SET payment_provider='manual_transfer', updated_at=NOW()
+            WHERE order_code=%s AND status='awaiting_payment'
+        """, (order_code,))
+    return order_code
+
+
+def submit_latest_manual_transfer(user_id: int) -> str | None:
+    initialize_database()
+    with db_connect() as conn:
+        row = conn.execute("""
+            SELECT order_code FROM purchase_orders
+            WHERE max_user_id=%s AND payment_provider='manual_transfer'
+              AND status='awaiting_payment'
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1 FOR UPDATE
+        """, (user_id,)).fetchone()
+        if not row:
+            return None
+        conn.execute("""
+            UPDATE purchase_orders
+            SET status='payment_review', updated_at=NOW()
+            WHERE order_code=%s AND status='awaiting_payment'
+        """, (row["order_code"],))
+        return str(row["order_code"])
+
+
+def list_manual_transfer_orders(limit: int = 100):
+    initialize_database()
+    with db_connect() as conn:
+        return conn.execute("""
+            SELECT p.order_code, p.max_user_id, u.username, u.first_name,
+                   p.package_credits, p.amount_rub, p.status, p.created_at
+            FROM purchase_orders p
+            JOIN users u ON u.max_user_id=p.max_user_id
+            WHERE p.payment_provider='manual_transfer'
+              AND p.status IN ('awaiting_payment', 'payment_review')
+            ORDER BY p.created_at ASC
+            LIMIT %s
+        """, (limit,)).fetchall()
+
+
+def approve_manual_transfer_order(order_code: str):
+    initialize_database()
+    with db_connect() as conn:
+        order = conn.execute("""
+            SELECT id, max_user_id, package_credits, amount_rub, status
+            FROM purchase_orders
+            WHERE order_code=%s AND payment_provider='manual_transfer'
+            FOR UPDATE
+        """, (order_code,)).fetchone()
+        if not order or order["status"] != "payment_review":
+            return None
+        key = f"manual-transfer:{order_code}"
+        inserted = conn.execute("""
+            INSERT INTO credit_transactions
+                (max_user_id, amount, reason, idempotency_key)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL
+            DO NOTHING RETURNING id
+        """, (
+            int(order["max_user_id"]), int(order["package_credits"]),
+            f"Оплата переводом, заказ {order_code}", key
+        )).fetchone()
+        if not inserted:
+            return None
+        conn.execute("""
+            UPDATE users SET balance=balance+%s, last_seen_at=NOW()
+            WHERE max_user_id=%s
+        """, (int(order["package_credits"]), int(order["max_user_id"])))
+        conn.execute("""
+            UPDATE purchase_orders SET status='paid', updated_at=NOW()
+            WHERE id=%s AND status='payment_review'
+        """, (int(order["id"]),))
+        return {
+            "max_user_id": int(order["max_user_id"]),
+            "credits": int(order["package_credits"]),
+            "amount_rub": int(order["amount_rub"]),
+            "order_code": order_code,
+        }
+
+
+def reject_manual_transfer_order(order_code: str):
+    initialize_database()
+    with db_connect() as conn:
+        row = conn.execute("""
+            UPDATE purchase_orders
+            SET status='payment_rejected', updated_at=NOW()
+            WHERE order_code=%s AND payment_provider='manual_transfer'
+              AND status='payment_review'
+            RETURNING max_user_id
+        """, (order_code,)).fetchone()
+    return int(row["max_user_id"]) if row else None
 
 
 def get_recent_purchase_orders(user_id: int, limit: int = 5):
@@ -532,7 +701,8 @@ def debit_generation(user_id: int, generation_id: int) -> tuple[bool, str]:
         conn.execute("UPDATE users SET balance=balance-%s, last_seen_at=NOW() WHERE max_user_id=%s",
                      (price, user_id))
         conn.execute("""
-            UPDATE generation_history SET status='starting', last_error=NULL
+            UPDATE generation_history
+            SET status='starting', last_error=NULL, submission_started_at=NOW()
             WHERE id=%s AND max_user_id=%s
         """, (generation_id, user_id))
     return True, "ok"
@@ -619,7 +789,23 @@ async def launch_generation(user_id: int, row):
             """, (task_id, generation_id, user_id))
         return True, task_id
     except Gen202Error as exc:
-        logger.warning("GEN202 rejected task: generation_id=%s", generation_id)
+        # 4xx — документированный отказ до создания задачи; можно вернуть кредиты.
+        # 2xx без taskId и 5xx неоднозначны: не возвращаем кредит автоматически,
+        # поскольку задача могла быть принята до сбоя ответа.
+        status_code = getattr(exc, "status_code", None)
+        if status_code is not None and (status_code >= 500 or 200 <= status_code < 300):
+            logger.warning(
+                "GEN202 submission outcome ambiguous: generation_id=%s status=%s",
+                generation_id, status_code,
+            )
+            with db_connect() as conn:
+                conn.execute("""
+                    UPDATE generation_history
+                    SET status='submission_unknown', last_error=%s
+                    WHERE id=%s AND max_user_id=%s AND status='starting'
+                """, (f"GEN202 HTTP {status_code}: {type(exc).__name__}", generation_id, user_id))
+            return False, "Ответ GEN202 неоднозначен. Кредиты сохранены в резерве; повторно не запускай запрос."
+        logger.warning("GEN202 rejected task: generation_id=%s status=%s", generation_id, status_code)
         refund_generation(user_id, generation_id, f"GEN202 отклонил задачу: {str(exc)[:700]}")
         return False, "GEN202 отклонил запрос. Кредиты возвращены."
     except Exception as exc:
@@ -658,7 +844,7 @@ async def refresh_generation(user_id: int, row):
                 UPDATE generation_history SET status='completed', result_url=%s, completed_at=NOW()
                 WHERE id=%s AND max_user_id=%s
             """, (urls[0], generation_id, user_id))
-        return "Готово! Ссылка на результат:\\n" + "\\n".join(urls[:4])
+        return "Готово! Ссылка на результат:\n" + "\n".join(urls[:4])
     if state in ("fail", "failed", "error"):
         reason = str(status.get("fail_message") or status.get("fail_code") or "Ошибка GEN202")
         refunded = refund_generation(user_id, generation_id, f"Ошибка GEN202: {reason}")
@@ -669,6 +855,105 @@ async def refresh_generation(user_id: int, row):
 
 def generation_status_keyboard():
     return message_keyboard([["Проверить генерацию"], ["Назад в меню"]])
+
+async def deliver_generation_notifications(limit: int = 20):
+    """Повторно доставляет уведомления о завершённых задачах до подтверждения MAX."""
+    with db_connect() as conn:
+        pending = conn.execute("""
+            SELECT id, max_user_id, status, result_url, last_error
+            FROM generation_history
+            WHERE status IN ('completed','failed')
+              AND notification_sent_at IS NULL
+              AND completed_at > NOW() - INTERVAL '48 hours'
+            ORDER BY completed_at, id
+            LIMIT %s
+        """, (limit,)).fetchall()
+
+    for item in pending:
+        generation_id = int(item["id"])
+        user_id = int(item["max_user_id"])
+        if item["status"] == "completed":
+            message = (
+                f"Генерация №{generation_id} готова!\n"
+                f"Результат: {item['result_url']}"
+            )
+        else:
+            message = (
+                f"Генерация №{generation_id} не удалась. Кредиты возвращены. "
+                f"{(item['last_error'] or '')[:500]}"
+            )
+
+        # Ставим отметку только после успешного ответа MAX.
+        await send_max(user_id, message, with_menu=True)
+        with db_connect() as conn:
+            conn.execute("""
+                UPDATE generation_history SET notification_sent_at=NOW()
+                WHERE id=%s AND notification_sent_at IS NULL
+            """, (generation_id,))
+
+
+async def generation_poll_worker():
+    """Проверяет активные задачи GEN202 и повторяет доставку уведомлений MAX."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            initialize_database()
+            # Если процесс умер после списания, но до сохранения taskId,
+            # не повторяем платный запрос: переводим запись в ручную сверку.
+            with db_connect() as conn:
+                conn.execute("""
+                    UPDATE generation_history
+                    SET status='submission_unknown',
+                        last_error='Процесс завершился до сохранения taskId; требуется сверка с GEN202',
+                        last_checked_at=NOW()
+                    WHERE status='starting'
+                      AND submission_started_at < NOW() - INTERVAL '2 minutes'
+                """)
+            with db_connect() as conn:
+                rows = conn.execute("""
+                    WITH due AS (
+                        SELECT id FROM generation_history
+                        WHERE status='processing' AND provider_task_id IS NOT NULL
+                          AND created_at > NOW() - INTERVAL '48 hours'
+                          AND (last_checked_at IS NULL OR last_checked_at < NOW() - INTERVAL '30 seconds')
+                        ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 10
+                    )
+                    UPDATE generation_history AS g SET last_checked_at=NOW()
+                    FROM due WHERE g.id=due.id
+                    RETURNING g.id, g.max_user_id, g.generation_type, g.prompt,
+                              g.resolution, g.price_credits, g.status, g.provider_task_id,
+                              g.result_url, g.reference_image_url
+                """).fetchall()
+            for row in rows:
+                await refresh_generation(int(row["max_user_id"]), row)
+
+            # Отдельная очередь: если MAX временно недоступен после завершения задачи,
+            # уведомление останется в базе и будет отправлено на следующем цикле.
+            await deliver_generation_notifications()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Generation polling worker iteration failed")
+        await asyncio.sleep(15)
+
+_generation_worker_task: asyncio.Task | None = None
+
+@app.on_event("startup")
+async def start_generation_poll_worker():
+    global _generation_worker_task
+    if _generation_worker_task is None or _generation_worker_task.done():
+        _generation_worker_task = asyncio.create_task(generation_poll_worker())
+
+@app.on_event("shutdown")
+async def stop_generation_poll_worker():
+    global _generation_worker_task
+    if _generation_worker_task and not _generation_worker_task.done():
+        _generation_worker_task.cancel()
+        try:
+            await _generation_worker_task
+        except asyncio.CancelledError:
+            pass
+    _generation_worker_task = None
 
 def max_ssl_context() -> ssl.SSLContext:
     context = ssl.create_default_context()
@@ -711,7 +996,7 @@ def credit_packages_keyboard():
 
 def payment_methods_keyboard():
     return message_keyboard([
-        ["Оплатить картой", "Оплатить по СБП"],
+        ["Оплатить переводом"],
         ["Назад в меню"],
     ])
 
@@ -806,17 +1091,85 @@ async def generate_image(body: ImageRequest):
 async def generate_video(body: VideoRequest):
     raise HTTPException(status_code=403, detail="Используй запуск через подтверждённый заказ в MAX")
 
-@app.get("/tasks/{task_id}")
-async def task_status(task_id: str):
-    try:
-        return await Gen202Client().get_task(task_id)
-    except Gen202Error as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-
 @app.get("/payment/return")
 async def payment_return():
     return {"message": "Возврат после оплаты. Проверь баланс кредитов в NEUROPIX."}
+
+
+@app.get("/admin/manual-transfers/panel", response_class=HTMLResponse)
+async def manual_transfers_admin_panel():
+    return HTMLResponse("""<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NEUROPIX — проверка переводов</title>
+<style>
+body{margin:0;background:#0b0b16;color:#f5f4ff;font:15px system-ui;padding:20px}
+main{max-width:900px;margin:auto}h1{font-size:23px}.muted{color:#aaa8c4}
+input,button{padding:12px;border-radius:10px;border:1px solid #34334d;background:#171728;color:#fff}
+input{width:min(100%,420px);box-sizing:border-box}button{cursor:pointer}button:disabled{opacity:.5}
+.row{background:#171728;border:1px solid #34334d;border-radius:13px;padding:14px;margin:10px 0}
+.actions{display:flex;gap:8px;margin-top:12px}.approve{background:#17452e}.reject{background:#51272c}
+#status{margin:12px 0;color:#c7c3e8}
+</style><main><h1>NEUROPIX — проверка переводов</h1>
+<p class="muted">Введи MAX_ADMIN_SECRET. Он используется только в запросах этой вкладки и не сохраняется.</p>
+<p><input id="secret" type="password" autocomplete="off" placeholder="MAX_ADMIN_SECRET"></p>
+<p><button id="load">Обновить заявки</button></p><div id="status"></div><div id="orders"></div></main>
+<script>
+const $=s=>document.querySelector(s), headers=()=>({'X-Admin-Secret':$('#secret').value});
+async function load(){const s=$('#secret').value.trim();if(!s){$('#status').textContent='Введи секрет администратора.';return}
+$('#status').textContent='Загружаю…';$('#orders').replaceChildren();
+try{const r=await fetch('/admin/manual-transfers',{headers:headers()});const d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка доступа');
+if(!d.orders.length){$('#status').textContent='Ожидающих заявок нет.';return}
+$('#status').textContent='Заявок: '+d.orders.length;
+d.orders.forEach(o=>{const el=document.createElement('section');el.className='row';
+const title=document.createElement('b');title.textContent='Заказ '+o.order_code+' · '+o.amount_rub+' ₽ · '+o.package_credits+' кредитов';
+const detail=document.createElement('div');detail.className='muted';detail.textContent=(o.first_name||'Пользователь')+' · MAX ID '+o.max_user_id+' · '+o.status+' · '+new Date(o.created_at).toLocaleString();
+el.append(title,detail);
+if(o.status==='payment_review'){const actions=document.createElement('div');actions.className='actions';
+[['Подтвердить оплату','approve','approve'],['Отклонить','reject','reject']].forEach(([label,cls,action])=>{const b=document.createElement('button');b.textContent=label;b.className=cls;b.onclick=()=>act(o.order_code,action,b);actions.append(b)});el.append(actions)}
+$('#orders').append(el)})}catch(e){$('#status').textContent=e.message}}
+async function act(code,action,button){if(action==='approve'&&!confirm('Подтвердить поступление денег и начислить кредиты?'))return;
+button.disabled=true;try{const r=await fetch('/admin/manual-transfers/'+encodeURIComponent(code)+'/'+action,{method:'POST',headers:headers()});const d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка');await load()}catch(e){$('#status').textContent=e.message;button.disabled=false}}
+$('#load').addEventListener('click',load);
+</script></html>""")
+
+
+@app.get("/admin/manual-transfers")
+async def admin_manual_transfers(x_admin_secret: str | None = Header(default=None)):
+    if x_admin_secret != required_env("MAX_ADMIN_SECRET"):
+        raise HTTPException(status_code=401, detail="Неверный admin secret")
+    return {"orders": list_manual_transfer_orders()}
+
+
+@app.post("/admin/manual-transfers/{order_code}/approve")
+async def admin_approve_manual_transfer(
+    order_code: str,
+    x_admin_secret: str | None = Header(default=None),
+):
+    if x_admin_secret != required_env("MAX_ADMIN_SECRET"):
+        raise HTTPException(status_code=401, detail="Неверный admin secret")
+    approved = approve_manual_transfer_order(order_code.strip().upper())
+    if not approved:
+        raise HTTPException(status_code=409, detail="Заявка не найдена, не ожидает проверки или уже обработана")
+    await send_max(
+        approved["max_user_id"],
+        f"Оплата подтверждена! Заказ {approved['order_code']}. Начислено {approved['credits']} кредитов.",
+        with_menu=True,
+    )
+    return {"ok": True, **approved}
+
+
+@app.post("/admin/manual-transfers/{order_code}/reject")
+async def admin_reject_manual_transfer(
+    order_code: str,
+    x_admin_secret: str | None = Header(default=None),
+):
+    if x_admin_secret != required_env("MAX_ADMIN_SECRET"):
+        raise HTTPException(status_code=401, detail="Неверный admin secret")
+    user_id = reject_manual_transfer_order(order_code.strip().upper())
+    if not user_id:
+        raise HTTPException(status_code=409, detail="Заявка не найдена или уже обработана")
+    await send_max(user_id, f"Платёж по заказу {order_code.strip().upper()} не удалось подтвердить. Обратись в поддержку.", with_menu=True)
+    return {"ok": True, "order_code": order_code.strip().upper()}
 
 
 @app.post("/webhook/yookassa")
@@ -888,6 +1241,10 @@ async def max_webhook(
         return {"ok": True}
 
     message = update.get("message") or {}
+    event_key = max_event_key(update)
+    if event_key and not claim_max_event(event_key):
+        return {"ok": True, "duplicate": True}
+
     sender = message.get("sender") or {}
     user_id = sender.get("user_id")
     body = message.get("body") or {}
@@ -998,75 +1355,41 @@ async def max_webhook(
         save_pending_payment_package(user_id, credits, amount)
         answer = f"Выбран пакет: {credits} кредитов за {amount} ₽.\n\nВыбери способ оплаты:"
         show_menu, keyboard = False, payment_methods_keyboard()
-    elif command in ("оплатить картой", "оплатить по сбп"):
+    elif command in ("оплатить переводом", "перевод по реквизитам"):
         package = get_pending_payment_package(user_id)
+        transfer_details = os.getenv("TRANSFER_PAYMENT_DETAILS", "").strip()
+        recipient_name = os.getenv("TRANSFER_RECIPIENT_NAME", "").strip()
+        transfer_enabled = os.getenv("MANUAL_TRANSFER_ENABLED", "false").strip().lower() == "true"
         if not package:
             answer = "Сначала выбери пакет кредитов в разделе «Купить кредиты»."
+        elif not transfer_enabled or not transfer_details or not recipient_name:
+            answer = "Оплата переводом временно не настроена. Пакет сохранён — попробуй позже."
         else:
             credits, amount = package
-            payment_method = "sbp" if command == "оплатить по сбп" else "bank_card"
-            order_code = create_pending_purchase_order(user_id, credits, amount)
-            try:
-                logger.info(
-                    "Payment creation started: order=%s method=%s amount=%s",
-                    order_code,
-                    payment_method,
-                    amount,
-                )
-                payment_id, payment_url = await create_yookassa_payment(
-                    order_code=order_code,
-                    amount_rub=amount,
-                    credits=credits,
-                    payment_method=payment_method,
-                )
-                save_payment_id(required_env("DATABASE_URL"), order_code, payment_id)
-                clear_pending_payment_package(user_id)
-                logger.info(
-                    "Payment created: order=%s provider_payment_id=%s",
-                    order_code,
-                    payment_id,
-                )
-                method_label = "СБП" if payment_method == "sbp" else "банковской картой"
-                answer = (
-                    f"Заказ №{order_code}\nПакет: {credits} кредитов — {amount} ₽.\n"
-                    f"Способ оплаты: {method_label}.\n\n"
-                    f"Перейди по ссылке для оплаты:\n{payment_url}\n\n"
-                    "Кредиты будут начислены после подтверждения платежа."
-                )
-            except Exception as exc:
-                logger.exception(
-                    "Payment creation failed: order=%s method=%s error_type=%s",
-                    order_code,
-                    payment_method,
-                    type(exc).__name__,
-                )
-                answer = (
-                    "Не удалось создать платёж. Деньги не списаны. "
-                    "Попробуй позже или обратись в поддержку. "
-                    f"Номер заказа: {order_code}."
-                )
+            order_code = create_manual_transfer_order(user_id, credits, amount)
+            clear_pending_payment_package(user_id)
+            answer = (
+                f"ЗАКАЗ №{order_code}\nПакет: {credits} кредитов — {amount} ₽.\n\n"
+                f"Получатель: {recipient_name}\n"
+                f"Реквизиты для перевода:\n{transfer_details}\n\n"
+                f"В назначении перевода укажи: {order_code}\n"
+                "После перевода нажми «Я оплатил». Кредиты будут начислены "
+                "только после проверки фактического поступления денег."
+            )
+            show_menu, keyboard = False, message_keyboard([["Я оплатил"], ["Отменить"]])
+    elif command in ("я оплатил", "оплатил"):
+        order_code = submit_latest_manual_transfer(user_id)
+        if order_code:
+            answer = f"Заявка по заказу {order_code} отправлена на проверку. Кредиты начислим после подтверждения поступления денег."
+        else:
+            answer = "Нет заказа, ожидающего оплаты переводом. Сначала выбери пакет кредитов."
     elif command == "мои заказы":
-        # Сверяем ожидающие заказы напрямую с API ЮKassa на запрос пользователя.
-        # Это подстраховывает случай, если HTTP-уведомление задержалось или потерялось.
-        for pending in get_awaiting_payment_records(user_id):
-            try:
-                payment = await fetch_yookassa_payment(str(pending["provider_payment_id"]))
-                if payment.get("status") == "succeeded":
-                    credited = credit_paid_order(required_env("DATABASE_URL"), payment)
-                    if credited:
-                        await send_max(
-                            user_id,
-                            f"Оплата получена! Начислено {payment.get('metadata', {}).get('credits', 'положенное количество')} кредитов.",
-                        )
-                elif payment.get("status") == "canceled":
-                    mark_payment_cancelled(required_env("DATABASE_URL"), payment)
-            except HTTPException:
-                # Ошибка сверки не должна ломать показ списка заказов.
-                pass
         orders = get_recent_purchase_orders(user_id)
         if orders:
             names = {
                 "awaiting_payment": "ожидает оплаты",
+                "payment_review": "перевод отправлен — проверяем",
+                "payment_rejected": "платёж не подтверждён",
                 "paid": "оплачен",
                 "cancelled": "отменён",
                 "failed": "ошибка оплаты",
@@ -1211,6 +1534,8 @@ async def max_webhook(
         answer = "Не понял команду. Выбери раздел кнопками меню ниже."
 
     await send_max(user_id, answer, with_menu=show_menu, keyboard=keyboard)
+    if event_key:
+        mark_max_event_processed(event_key)
     return {"ok": True}
 
 
@@ -1242,3 +1567,14 @@ async def register_webhook(x_admin_secret: str | None = Header(default=None)):
     if response.is_error or (isinstance(data, dict) and data.get("success") is False):
         raise HTTPException(status_code=502, detail={"status": response.status_code, "response": data})
     return {"ok": True, "response": data}
+
+
+from miniapp import INDEX as MINIAPP_INDEX, router as miniapp_router
+app.include_router(miniapp_router)
+
+
+@app.get("/", include_in_schema=False)
+async def root_miniapp():
+    if not MINIAPP_INDEX.is_file():
+        raise HTTPException(status_code=503, detail="Интерфейс Mini App ещё не установлен")
+    return FileResponse(MINIAPP_INDEX)
