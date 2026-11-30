@@ -10,6 +10,7 @@ import psycopg
 from psycopg.rows import dict_row
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from gen202 import Gen202Client, Gen202Error
@@ -1093,6 +1094,43 @@ async def generate_video(body: VideoRequest):
 @app.get("/payment/return")
 async def payment_return():
     return {"message": "Возврат после оплаты. Проверь баланс кредитов в NEUROPIX."}
+
+
+@app.get("/admin/manual-transfers/panel", response_class=HTMLResponse)
+async def manual_transfers_admin_panel():
+    return HTMLResponse("""<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NEUROPIX — проверка переводов</title>
+<style>
+body{margin:0;background:#0b0b16;color:#f5f4ff;font:15px system-ui;padding:20px}
+main{max-width:900px;margin:auto}h1{font-size:23px}.muted{color:#aaa8c4}
+input,button{padding:12px;border-radius:10px;border:1px solid #34334d;background:#171728;color:#fff}
+input{width:min(100%,420px);box-sizing:border-box}button{cursor:pointer}button:disabled{opacity:.5}
+.row{background:#171728;border:1px solid #34334d;border-radius:13px;padding:14px;margin:10px 0}
+.actions{display:flex;gap:8px;margin-top:12px}.approve{background:#17452e}.reject{background:#51272c}
+#status{margin:12px 0;color:#c7c3e8}
+</style><main><h1>NEUROPIX — проверка переводов</h1>
+<p class="muted">Введи MAX_ADMIN_SECRET. Он используется только в запросах этой вкладки и не сохраняется.</p>
+<p><input id="secret" type="password" autocomplete="off" placeholder="MAX_ADMIN_SECRET"></p>
+<p><button id="load">Обновить заявки</button></p><div id="status"></div><div id="orders"></div></main>
+<script>
+const $=s=>document.querySelector(s), headers=()=>({'X-Admin-Secret':$('#secret').value});
+async function load(){const s=$('#secret').value.trim();if(!s){$('#status').textContent='Введи секрет администратора.';return}
+$('#status').textContent='Загружаю…';$('#orders').replaceChildren();
+try{const r=await fetch('/admin/manual-transfers',{headers:headers()});const d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка доступа');
+if(!d.orders.length){$('#status').textContent='Ожидающих заявок нет.';return}
+$('#status').textContent='Заявок: '+d.orders.length;
+d.orders.forEach(o=>{const el=document.createElement('section');el.className='row';
+const title=document.createElement('b');title.textContent='Заказ '+o.order_code+' · '+o.amount_rub+' ₽ · '+o.package_credits+' кредитов';
+const detail=document.createElement('div');detail.className='muted';detail.textContent=(o.first_name||'Пользователь')+' · MAX ID '+o.max_user_id+' · '+o.status+' · '+new Date(o.created_at).toLocaleString();
+el.append(title,detail);
+if(o.status==='payment_review'){const actions=document.createElement('div');actions.className='actions';
+[['Подтвердить оплату','approve','approve'],['Отклонить','reject','reject']].forEach(([label,cls,action])=>{const b=document.createElement('button');b.textContent=label;b.className=cls;b.onclick=()=>act(o.order_code,action,b);actions.append(b)});el.append(actions)}
+$('#orders').append(el)})}catch(e){$('#status').textContent=e.message}}
+async function act(code,action,button){if(action==='approve'&&!confirm('Подтвердить поступление денег и начислить кредиты?'))return;
+button.disabled=true;try{const r=await fetch('/admin/manual-transfers/'+encodeURIComponent(code)+'/'+action,{method:'POST',headers:headers()});const d=await r.json();if(!r.ok)throw Error(d.detail||'Ошибка');await load()}catch(e){$('#status').textContent=e.message;button.disabled=false}}
+$('#load').addEventListener('click',load);
+</script></html>""")
 
 
 @app.get("/admin/manual-transfers")
