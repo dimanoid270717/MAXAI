@@ -1040,11 +1040,39 @@ async def max_webhook(
                     payment_method,
                     type(exc).__name__,
                 )
-                answer = (
-                    "Не удалось создать платёж. Деньги не списаны. "
-                    "Попробуй позже или обратись в поддержку. "
-                    f"Номер заказа: {order_code}."
+                # Не оставляем неуспешную попытку в статусе ожидания оплаты.
+                try:
+                    with db_connect() as conn:
+                        conn.execute(
+                            """UPDATE purchase_orders
+                               SET status='failed', updated_at=NOW()
+                               WHERE order_code=%s
+                                 AND status='awaiting_payment'
+                                 AND provider_payment_id IS NULL""",
+                            (order_code,),
+                        )
+                except Exception:
+                    logger.exception("Could not mark failed payment order: %s", order_code)
+
+                detail = getattr(exc, "detail", None)
+                sbp_unavailable = (
+                    payment_method == "sbp"
+                    and isinstance(detail, dict)
+                    and detail.get("provider_code") == "invalid_request"
+                    and detail.get("provider_description") == "Payment method is not available"
                 )
+                if sbp_unavailable:
+                    answer = (
+                        "СБП пока не подключён к магазину ЮKassa. "
+                        "Деньги не списаны. Выбери «Оплатить картой» — этот способ работает. "
+                        f"Номер неудачной попытки: {order_code}."
+                    )
+                else:
+                    answer = (
+                        "ЮKassa не смогла создать платёж. Деньги не списаны. "
+                        "Попробуй оплатить картой или позже повторить попытку. "
+                        f"Номер заказа: {order_code}."
+                    )
     elif command == "мои заказы":
         # Сверяем ожидающие заказы напрямую с API ЮKassa на запрос пользователя.
         # Это подстраховывает случай, если HTTP-уведомление задержалось или потерялось.
