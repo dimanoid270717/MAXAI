@@ -31,7 +31,7 @@ jobs:
           pip install -r requirements.txt
 
       - name: Compile application
-        run: python -m py_compile main.py gen202.py yookassa.py
+        run: python -m py_compile main.py miniapp.py gen202.py yookassa.py
 
       - name: Run tests
         run: python -m unittest discover -s tests -v
