@@ -13,15 +13,6 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from gen202 import Gen202Client, Gen202Error
-from yookassa import (
-    create_yookassa_payment,
-    save_payment_id,
-    fetch_yookassa_payment,
-    fetch_yookassa_refund,
-    credit_paid_order,
-    mark_payment_cancelled,
-    process_yookassa_refund,
-)
 
 load_dotenv()
 
@@ -232,22 +223,60 @@ def get_credit_activity(user_id: int, limit: int = 5):
         """, (user_id, limit)).fetchall()
 
 
-def create_pending_purchase_order(user_id: int, credits: int, amount_rub: int) -> str:
+def create_manual_transfer_order(user_id: int, credits: int, amount_rub: int) -> str:
     if credits not in (100, 300, 500, 1000) or amount_rub != credits:
         raise ValueError("Неизвестный пакет кредитов")
     initialize_database()
     code = secrets.token_hex(5).upper()
     with db_connect() as conn:
-        conn.execute(
-            "INSERT INTO users(max_user_id) VALUES (%s) ON CONFLICT DO NOTHING",
-            (user_id,),
-        )
+        conn.execute("INSERT INTO users(max_user_id) VALUES (%s) ON CONFLICT DO NOTHING", (user_id,))
         conn.execute("""
             INSERT INTO purchase_orders
-                (order_code, max_user_id, package_credits, amount_rub, status)
-            VALUES (%s, %s, %s, %s, 'awaiting_payment')
+                (order_code, max_user_id, package_credits, amount_rub, status, payment_provider)
+            VALUES (%s, %s, %s, %s, 'awaiting_payment', 'manual_transfer')
         """, (code, user_id, credits, amount_rub))
     return code
+
+
+def create_pending_purchase_order(user_id: int, credits: int, amount_rub: int) -> str:
+    return create_manual_transfer_order(user_id, credits, amount_rub)
+
+
+def approve_manual_transfer_order(order_code: str):
+    initialize_database()
+    with db_connect() as conn:
+        order = conn.execute("""
+            SELECT id, max_user_id, package_credits, status FROM purchase_orders
+            WHERE order_code=%s AND payment_provider='manual_transfer' FOR UPDATE
+        """, (order_code.strip().upper(),)).fetchone()
+        if not order:
+            raise HTTPException(status_code=404, detail="Заказ не найден")
+        if order["status"] == "paid":
+            return {"ok": True, "already_paid": True, "order_code": order_code}
+        if order["status"] != "payment_review":
+            raise HTTPException(status_code=409, detail="Заказ не ожидает проверки оплаты")
+        uid, credits = int(order["max_user_id"]), int(order["package_credits"])
+        conn.execute("UPDATE users SET balance=balance+%s WHERE max_user_id=%s", (credits, uid))
+        conn.execute("""
+            INSERT INTO credit_transactions(max_user_id, amount, reason, idempotency_key)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
+        """, (uid, credits, f"Покупка пакета {order_code}", f"manual-transfer:{order_code.strip().upper()}"))
+        conn.execute("UPDATE purchase_orders SET status='paid', updated_at=NOW() WHERE id=%s", (order["id"],))
+    return {"ok": True, "already_paid": False, "order_code": order_code, "user_id": uid, "credits": credits}
+
+
+def reject_manual_transfer_order(order_code: str):
+    initialize_database()
+    with db_connect() as conn:
+        row = conn.execute("""
+            UPDATE purchase_orders SET status='failed', updated_at=NOW()
+            WHERE order_code=%s AND payment_provider='manual_transfer' AND status='payment_review'
+            RETURNING order_code
+        """, (order_code.strip().upper(),)).fetchone()
+    if not row:
+        raise HTTPException(status_code=409, detail="Заказ не найден или уже обработан")
+    return {"ok": True, "order_code": row["order_code"]}
 
 
 def get_recent_purchase_orders(user_id: int, limit: int = 5):
@@ -711,11 +740,7 @@ def credit_packages_keyboard():
 
 
 def payment_methods_keyboard():
-    # СБП скрыт до подтверждения его подключения в кабинете ЮKassa.
-    return message_keyboard([
-        ["Оплатить картой"],
-        ["Назад в меню"],
-    ])
+    return message_keyboard([["Оплатить по реквизитам"], ["Назад в меню"]])
 
 
 def effects_keyboard():
@@ -819,48 +844,6 @@ async def task_status(task_id: str):
 @app.get("/payment/return")
 async def payment_return():
     return {"message": "Возврат после оплаты. Проверь баланс кредитов в NEUROPIX."}
-
-
-@app.post("/webhook/yookassa")
-async def yookassa_webhook(request: Request):
-    notification = await request.json()
-    event = notification.get("event")
-    obj = notification.get("object") or {}
-    database_url = required_env("DATABASE_URL")
-
-    if event in ("payment.succeeded", "payment.canceled"):
-        payment_id = obj.get("id")
-        if not payment_id:
-            return {"ok": True}
-        payment = await fetch_yookassa_payment(str(payment_id))
-        if event == "payment.succeeded":
-            credited = credit_paid_order(database_url, payment)
-            if credited:
-                order_code = (payment.get("metadata") or {}).get("order_code")
-                with db_connect() as conn:
-                    order = conn.execute(
-                        "SELECT max_user_id, package_credits FROM purchase_orders WHERE order_code=%s",
-                        (order_code,),
-                    ).fetchone()
-                if order:
-                    await send_max(
-                        int(order["max_user_id"]),
-                        f"Оплата получена! Начислено {order['package_credits']} кредитов.",
-                        with_menu=True,
-                    )
-        else:
-            mark_payment_cancelled(database_url, payment)
-        return {"ok": True}
-
-    if event == "refund.succeeded":
-        refund_id = obj.get("id")
-        if not refund_id:
-            return {"ok": True}
-        refund = await fetch_yookassa_refund(str(refund_id))
-        result = process_yookassa_refund(database_url, refund)
-        return {"ok": True, "refund_result": result}
-
-    return {"ok": True}
 
 
 @app.post("/webhook/max")
@@ -998,112 +981,60 @@ async def max_webhook(
         }
         credits, amount = packages[command]
         save_pending_payment_package(user_id, credits, amount)
-        answer = f"Выбран пакет: {credits} кредитов за {amount} ₽.\n\nСБП пока не подключён к магазину ЮKassa. Сейчас доступна оплата картой:"
+        answer = f"Выбран пакет: {credits} кредитов за {amount} ₽.\\n\\nНажми «Оплатить по реквизитам», чтобы получить данные для перевода:"
         show_menu, keyboard = False, payment_methods_keyboard()
-    elif command in ("оплатить картой", "оплатить по сбп"):
+    elif command in ("оплатить по реквизитам", "оплатить по сбп"):
         package = get_pending_payment_package(user_id)
+        enabled = os.getenv("MANUAL_TRANSFER_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+        recipient = os.getenv("TRANSFER_RECIPIENT_NAME", "").strip()
+        details = os.getenv("TRANSFER_PAYMENT_DETAILS", "").strip()
         if not package:
             answer = "Сначала выбери пакет кредитов в разделе «Купить кредиты»."
+        elif not enabled or not recipient or not details:
+            answer = "Оплата по реквизитам временно не настроена. Обратись в поддержку."
         else:
             credits, amount = package
-            payment_method = "sbp" if command == "оплатить по сбп" else "bank_card"
-            order_code = create_pending_purchase_order(user_id, credits, amount)
-            try:
-                logger.info(
-                    "Payment creation started: order=%s method=%s amount=%s",
-                    order_code,
-                    payment_method,
-                    amount,
-                )
-                payment_id, payment_url = await create_yookassa_payment(
-                    order_code=order_code,
-                    amount_rub=amount,
-                    credits=credits,
-                    payment_method=payment_method,
-                )
-                save_payment_id(required_env("DATABASE_URL"), order_code, payment_id)
-                clear_pending_payment_package(user_id)
-                logger.info(
-                    "Payment created: order=%s provider_payment_id=%s",
-                    order_code,
-                    payment_id,
-                )
-                method_label = "СБП" if payment_method == "sbp" else "банковской картой"
-                answer = (
-                    f"Заказ №{order_code}\nПакет: {credits} кредитов — {amount} ₽.\n"
-                    f"Способ оплаты: {method_label}.\n\n"
-                    f"Перейди по ссылке для оплаты:\n{payment_url}\n\n"
-                    "Кредиты будут начислены после подтверждения платежа."
-                )
-            except Exception as exc:
-                logger.exception(
-                    "Payment creation failed: order=%s method=%s error_type=%s",
-                    order_code,
-                    payment_method,
-                    type(exc).__name__,
-                )
-                # Не оставляем неуспешную попытку в статусе ожидания оплаты.
-                try:
-                    with db_connect() as conn:
-                        conn.execute(
-                            """UPDATE purchase_orders
-                               SET status='failed', updated_at=NOW()
-                               WHERE order_code=%s
-                                 AND status='awaiting_payment'
-                                 AND provider_payment_id IS NULL""",
-                            (order_code,),
-                        )
-                except Exception:
-                    logger.exception("Could not mark failed payment order: %s", order_code)
-
-                detail = getattr(exc, "detail", None)
-                sbp_unavailable = (
-                    payment_method == "sbp"
-                    and isinstance(detail, dict)
-                    and detail.get("provider_code") == "invalid_request"
-                    and detail.get("provider_description") == "Payment method is not available"
-                )
-                if sbp_unavailable:
-                    answer = (
-                        "СБП пока не подключён к магазину ЮKassa. "
-                        "Деньги не списаны. Выбери «Оплатить картой» — этот способ работает. "
-                        f"Номер неудачной попытки: {order_code}."
-                    )
-                else:
-                    answer = (
-                        "ЮKassa не смогла создать платёж. Деньги не списаны. "
-                        "Попробуй оплатить картой или позже повторить попытку. "
-                        f"Номер заказа: {order_code}."
-                    )
+            order_code = create_manual_transfer_order(user_id, credits, amount)
+            clear_pending_payment_package(user_id)
+            answer = (
+                f"ЗАКАЗ №{order_code}\\n"
+                f"Пакет: {credits} кредитов — {amount} ₽.\\n\\n"
+                f"Получатель: {recipient}\\n"
+                f"Реквизиты СБП: {details}\\n"
+                f"Сумма перевода: {amount} ₽\\n"
+                f"Комментарий к переводу: {order_code}\\n\\n"
+                "После перевода нажми «Я оплатил». Кредиты будут начислены "
+                "после проверки поступления денег администратором."
+            )
+            show_menu, keyboard = False, message_keyboard([["Я оплатил"], ["Отменить"]])
+    elif command == "я оплатил":
+        with db_connect() as conn:
+            row = conn.execute("""
+                SELECT order_code FROM purchase_orders
+                WHERE max_user_id=%s AND payment_provider='manual_transfer'
+                  AND status='awaiting_payment'
+                ORDER BY created_at DESC LIMIT 1
+            """, (user_id,)).fetchone()
+            if row:
+                conn.execute("""
+                    UPDATE purchase_orders SET status='payment_review', updated_at=NOW()
+                    WHERE order_code=%s AND status='awaiting_payment'
+                """, (row["order_code"],))
+        if row:
+            answer = f"Заказ №{row['order_code']} отправлен на проверку. Кредиты будут начислены после подтверждения перевода."
+        else:
+            answer = "Нет заказа, ожидающего оплаты. Сначала выбери пакет и получи реквизиты."
     elif command == "мои заказы":
-        # Сверяем ожидающие заказы напрямую с API ЮKassa на запрос пользователя.
-        # Это подстраховывает случай, если HTTP-уведомление задержалось или потерялось.
-        for pending in get_awaiting_payment_records(user_id):
-            try:
-                payment = await fetch_yookassa_payment(str(pending["provider_payment_id"]))
-                if payment.get("status") == "succeeded":
-                    credited = credit_paid_order(required_env("DATABASE_URL"), payment)
-                    if credited:
-                        await send_max(
-                            user_id,
-                            f"Оплата получена! Начислено {payment.get('metadata', {}).get('credits', 'положенное количество')} кредитов.",
-                        )
-                elif payment.get("status") == "canceled":
-                    mark_payment_cancelled(required_env("DATABASE_URL"), payment)
-            except HTTPException:
-                # Ошибка сверки не должна ломать показ списка заказов.
-                pass
         orders = get_recent_purchase_orders(user_id)
         if orders:
             names = {
-                "awaiting_payment": "ожидает оплаты",
-                "paid": "оплачен",
+                "awaiting_payment": "ожидает перевода",
+                "payment_review": "перевод проверяется",
+                "paid": "оплачен, кредиты начислены",
                 "cancelled": "отменён",
-                "failed": "ошибка оплаты",
-                "refunded": "возврат выполнен",
-                "refund_review": "возврат — нужна проверка",
+                "failed": "отклонён",
             }
-            answer = "ТВОИ ЗАКАЗЫ\n\n" + "\n".join(
+            answer = "ТВОИ ЗАКАЗЫ\\n\\n" + "\\n".join(
                 f"• {o['order_code']} — {o['package_credits']} кредитов, "
                 f"{o['amount_rub']} ₽; {names.get(o['status'], o['status'])}"
                 for o in orders
@@ -1242,6 +1173,48 @@ async def max_webhook(
 
     await send_max(user_id, answer, with_menu=show_menu, keyboard=keyboard)
     return {"ok": True}
+
+
+
+
+
+@app.get("/admin/manual-transfers")
+async def admin_manual_transfers(x_admin_secret: str | None = Header(default=None)):
+    if not secrets.compare_digest(x_admin_secret or "", required_env("MAX_ADMIN_SECRET")):
+        raise HTTPException(status_code=401, detail="Неверный admin secret")
+    initialize_database()
+    with db_connect() as conn:
+        rows = conn.execute("""
+            SELECT order_code, max_user_id, package_credits, amount_rub, status, created_at
+            FROM purchase_orders WHERE payment_provider='manual_transfer'
+              AND status IN ('awaiting_payment','payment_review')
+            ORDER BY created_at ASC LIMIT 100
+        """).fetchall()
+    return {"items": [{
+        "order_code": r["order_code"], "user_id": int(r["max_user_id"]),
+        "credits": int(r["package_credits"]), "amount_rub": int(r["amount_rub"]),
+        "status": r["status"], "created_at": r["created_at"].isoformat()
+    } for r in rows]}
+
+
+@app.post("/admin/manual-transfers/{order_code}/approve")
+async def admin_approve_manual_transfer(order_code: str, x_admin_secret: str | None = Header(default=None)):
+    if not secrets.compare_digest(x_admin_secret or "", required_env("MAX_ADMIN_SECRET")):
+        raise HTTPException(status_code=401, detail="Неверный admin secret")
+    result = approve_manual_transfer_order(order_code)
+    if not result.get("already_paid"):
+        try:
+            await send_max(result["user_id"], f"Оплата заказа №{result['order_code']} подтверждена. Начислено {result['credits']} кредитов.", with_menu=True)
+        except Exception:
+            logger.exception("Could not notify user after manual transfer approval")
+    return result
+
+
+@app.post("/admin/manual-transfers/{order_code}/reject")
+async def admin_reject_manual_transfer(order_code: str, x_admin_secret: str | None = Header(default=None)):
+    if not secrets.compare_digest(x_admin_secret or "", required_env("MAX_ADMIN_SECRET")):
+        raise HTTPException(status_code=401, detail="Неверный admin secret")
+    return reject_manual_transfer_order(order_code)
 
 
 @app.post("/max/register-webhook")
