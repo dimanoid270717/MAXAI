@@ -29,6 +29,13 @@ class PaymentBody(BaseModel):
     credits: int
 
 
+def _manual_transfer_settings():
+    enabled = os.getenv("MANUAL_TRANSFER_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    recipient = os.getenv("TRANSFER_RECIPIENT_NAME", "").strip()
+    details = os.getenv("TRANSFER_PAYMENT_DETAILS", "").strip()
+    return enabled and bool(recipient) and bool(details), recipient, details
+
+
 def _db():
     from main import db_connect, initialize_database
     initialize_database()
@@ -124,8 +131,8 @@ async def miniapp_auth(body: AuthBody):
         "user": {"id": user_id, "first_name": user.get("first_name") or "Пользователь"},
         "balance": int(row["balance"]) if row else 0,
         "generation_enabled": os.getenv("ENABLE_PAID_GENERATION", "false").lower() in ("1", "true", "yes", "on"),
-        "payments_configured": bool(os.getenv("YOOKASSA_SHOP_ID") and os.getenv("YOOKASSA_SECRET_KEY")),
-        "payments_enabled": os.getenv("ENABLE_PAYMENTS", "false").strip().lower() in ("1", "true", "yes", "on"),
+        "payments_configured": _manual_transfer_settings()[0],
+        "payments_enabled": _manual_transfer_settings()[0],
     }
 
 
@@ -139,8 +146,8 @@ async def miniapp_me(authorization: str | None = Header(default=None)):
         "user": {"id": user_id, "first_name": row["first_name"] if row else "Пользователь"},
         "balance": int(row["balance"]) if row else 0,
         "generation_enabled": os.getenv("ENABLE_PAID_GENERATION", "false").lower() in ("1", "true", "yes", "on"),
-        "payments_configured": bool(os.getenv("YOOKASSA_SHOP_ID") and os.getenv("YOOKASSA_SECRET_KEY")),
-        "payments_enabled": os.getenv("ENABLE_PAYMENTS", "false").strip().lower() in ("1", "true", "yes", "on"),
+        "payments_configured": _manual_transfer_settings()[0],
+        "payments_enabled": _manual_transfer_settings()[0],
     }
 
 
@@ -198,16 +205,35 @@ async def miniapp_generate(body: GenerateBody, authorization: str | None = Heade
 @router.post("/miniapp/api/payment")
 async def miniapp_payment(body: PaymentBody, authorization: str | None = Header(default=None)):
     user_id = _current_user(authorization)
-    if os.getenv("ENABLE_PAYMENTS", "false").strip().lower() not in ("1", "true", "yes", "on"):
-        raise HTTPException(status_code=503, detail="Приём платежей пока выключен до проверки кассовых и налоговых настроек.")
+    enabled, recipient, details = _manual_transfer_settings()
+    if not enabled:
+        raise HTTPException(status_code=503, detail="Оплата переводом пока не настроена.")
     if body.credits not in (100, 300, 500, 1000):
         raise HTTPException(status_code=400, detail="Неизвестный пакет")
-    from main import create_pending_purchase_order, required_env
-    from yookassa import create_yookassa_payment, save_payment_id
-    order_code = create_pending_purchase_order(user_id, body.credits, body.credits)
-    payment_id, payment_url = await create_yookassa_payment(
-        order_code=order_code, amount_rub=body.credits,
-        credits=body.credits, payment_method="bank_card"
-    )
-    save_payment_id(required_env("DATABASE_URL"), order_code, payment_id)
-    return {"order_code": order_code, "payment_url": payment_url, "credits": body.credits}
+    from main import create_manual_transfer_order
+    order_code = create_manual_transfer_order(user_id, body.credits, body.credits)
+    return {
+        "order_code": order_code,
+        "credits": body.credits,
+        "amount_rub": body.credits,
+        "recipient_name": recipient,
+        "transfer_details": details,
+    }
+
+
+@router.post("/miniapp/api/payment/{order_code}/submitted")
+async def miniapp_payment_submitted(order_code: str, authorization: str | None = Header(default=None)):
+    user_id = _current_user(authorization)
+    db_connect = _db()
+    with db_connect() as conn:
+        row = conn.execute("""
+            UPDATE purchase_orders
+            SET status='payment_review', updated_at=NOW()
+            WHERE order_code=%s AND max_user_id=%s
+              AND payment_provider='manual_transfer'
+              AND status='awaiting_payment'
+            RETURNING order_code
+        """, (order_code.strip().upper(), user_id)).fetchone()
+    if not row:
+        raise HTTPException(status_code=409, detail="Заказ не найден или уже отправлен на проверку.")
+    return {"ok": True, "order_code": row["order_code"]}
