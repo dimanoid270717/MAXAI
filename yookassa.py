@@ -83,7 +83,11 @@ async def create_yookassa_payment(
         )
         raise HTTPException(
             status_code=502,
-            detail=f"ЮKassa отклонила создание платежа (HTTP {exc.response.status_code})",
+            detail={
+                "provider_code": safe_error.get("code"),
+                "provider_description": safe_error.get("description"),
+                "http_status": exc.response.status_code,
+            },
         ) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(
