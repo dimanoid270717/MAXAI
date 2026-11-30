@@ -710,8 +710,9 @@ def credit_packages_keyboard():
 
 
 def payment_methods_keyboard():
+    # СБП скрыт до подтверждения его подключения в кабинете ЮKassa.
     return message_keyboard([
-        ["Оплатить картой", "Оплатить по СБП"],
+        ["Оплатить картой"],
         ["Назад в меню"],
     ])
 
@@ -996,7 +997,7 @@ async def max_webhook(
         }
         credits, amount = packages[command]
         save_pending_payment_package(user_id, credits, amount)
-        answer = f"Выбран пакет: {credits} кредитов за {amount} ₽.\n\nВыбери способ оплаты:"
+        answer = f"Выбран пакет: {credits} кредитов за {amount} ₽.\n\nСБП пока не подключён к магазину ЮKassa. Сейчас доступна оплата картой:"
         show_menu, keyboard = False, payment_methods_keyboard()
     elif command in ("оплатить картой", "оплатить по сбп"):
         package = get_pending_payment_package(user_id)
