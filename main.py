@@ -10,7 +10,7 @@ import psycopg
 from psycopg.rows import dict_row
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Header, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field, HttpUrl
 
 from gen202 import Gen202Client, Gen202Error
@@ -1569,10 +1569,12 @@ async def register_webhook(x_admin_secret: str | None = Header(default=None)):
     return {"ok": True, "response": data}
 
 
-from miniapp import router as miniapp_router
+from miniapp import INDEX as MINIAPP_INDEX, router as miniapp_router
 app.include_router(miniapp_router)
 
 
 @app.get("/", include_in_schema=False)
-async def root_redirect():
-    return RedirectResponse(url="/miniapp", status_code=307)
+async def root_miniapp():
+    if not MINIAPP_INDEX.is_file():
+        raise HTTPException(status_code=503, detail="Интерфейс Mini App ещё не установлен")
+    return FileResponse(MINIAPP_INDEX)
